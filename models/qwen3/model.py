@@ -1,35 +1,56 @@
 from torch import Tensor, nn
 
 from .config import Qwen3Config
-from .layers import GroupedQueryAttention, RMSNorm, SwiGLU, compute_rope
+from .layers import Qwen3Attention, Qwen3MLP, Qwen3RMSNorm, Qwen3RotaryEmbedding
 
 
-class TransformerBlock(nn.Module):
+class Qwen3DecoderLayer(nn.Module):
     def __init__(self, config: Qwen3Config) -> None:
         super().__init__()
-        self.norm1 = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.attn = GroupedQueryAttention(config)
-        self.norm2 = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.ffn = SwiGLU(config.hidden_size, config.intermediate_size)
+        self.self_attn = Qwen3Attention(config)
+        self.mlp = Qwen3MLP(config)
+        self.input_layernorm = Qwen3RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = Qwen3RMSNorm(
+            config.hidden_size, config.rms_norm_eps
+        )
 
     def forward(self, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin)
-        return x + self.ffn(self.norm2(x))
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+        return x + self.mlp(self.post_attention_layernorm(x))
 
 
-class Qwen3(nn.Module):
+class Qwen3Model(nn.Module):
     def __init__(self, config: Qwen3Config) -> None:
         super().__init__()
         self.config = config
-        self.embedding = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
-            TransformerBlock(config) for _ in range(config.num_hidden_layers)
+            Qwen3DecoderLayer(config) for _ in range(config.num_hidden_layers)
         )
-        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.norm = Qwen3RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.rotary_emb = Qwen3RotaryEmbedding(config)
+
+    def forward(self, input_ids: Tensor) -> Tensor:
+        _, seq_len = input_ids.shape
+        if seq_len > self.config.max_position_embeddings:
+            raise ValueError("Sequence length exceeds max_position_embeddings")
+
+        x = self.embed_tokens(input_ids)  # [B, T, C]
+        cos, sin = self.rotary_emb(x)  # [T, D // 2]
+        for layer in self.layers:
+            x = layer(x, cos, sin)
+        return self.norm(x)
+
+
+class Qwen3ForCausalLM(nn.Module):
+    def __init__(self, config: Qwen3Config) -> None:
+        super().__init__()
+        self.config = config
+        self.model = Qwen3Model(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.apply(self._init_weights)
         if config.tie_word_embeddings:
-            self.lm_head.weight = self.embedding.weight
+            self.lm_head.weight = self.model.embed_tokens.weight
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, (nn.Linear, nn.Embedding)):
@@ -39,14 +60,7 @@ class Qwen3(nn.Module):
 
     def forward(self, input_ids: Tensor) -> Tensor:
         """Map token IDs [B, T] to logits [B, T, vocab_size]."""
-        _, seq_len = input_ids.shape
-        if seq_len > self.config.max_position_embeddings:
-            raise ValueError("Sequence length exceeds max_position_embeddings")
+        return self.lm_head(self.model(input_ids))
 
-        x = self.embedding(input_ids)  # [B, T, C]
-        cos, sin = compute_rope(
-            self.config.head_dim, seq_len, self.config.rope_theta, device=x.device
-        )  # [T, D // 2]
-        for layer in self.layers:
-            x = layer(x, cos, sin)
-        return self.lm_head(self.norm(x))
+
+Qwen3 = Qwen3ForCausalLM
