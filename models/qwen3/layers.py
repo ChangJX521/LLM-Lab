@@ -2,8 +2,6 @@
 C: hidden size, I: intermediate size.
 """
 
-import math
-
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -19,8 +17,9 @@ class Qwen3RMSNorm(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         values = x.float()
-        rms = torch.sqrt(values.square().mean(dim=-1, keepdim=True) + self.eps)
-        return (self.weight * (values / rms)).to(x.dtype)
+        variance = values.square().mean(dim=-1, keepdim=True)
+        normalized = values * torch.rsqrt(variance + self.eps)
+        return self.weight * normalized.to(x.dtype)
 
 
 class Qwen3MLP(nn.Module):
@@ -48,23 +47,23 @@ class Qwen3RotaryEmbedding(nn.Module):
         indices = torch.arange(
             0, self.head_dim, 2, dtype=torch.float32, device=x.device
         )
-        inv_freq = self.rope_theta ** (-indices / self.head_dim)
+        inv_freq = 1.0 / (self.rope_theta ** (indices / self.head_dim))
         positions = torch.arange(x.size(1), dtype=torch.float32, device=x.device)
         angles = torch.outer(positions, inv_freq)  # [T, D // 2]
-        return angles.cos(), angles.sin()
+        return angles.cos().to(x.dtype), angles.sin().to(x.dtype)
 
 
 def apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     """Rotate paired channels from opposite halves of each head."""
     left, right = x.chunk(2, dim=-1)  # [B, H or K, T, D // 2]
-    rotated = torch.cat((left * cos - right * sin, left * sin + right * cos), dim=-1)
-    return rotated.to(x.dtype)
+    return torch.cat((left * cos - right * sin, left * sin + right * cos), dim=-1)
 
 
 class Qwen3Attention(nn.Module):
     def __init__(self, config: Qwen3Config) -> None:
         super().__init__()
         self.head_dim = config.head_dim
+        self.scaling = self.head_dim**-0.5
         self.num_key_value_groups = (
             config.num_attention_heads // config.num_key_value_heads
         )
@@ -91,13 +90,13 @@ class Qwen3Attention(nn.Module):
         k = k.repeat_interleave(self.num_key_value_groups, dim=1)  # [B, H, T, D]
         v = v.repeat_interleave(self.num_key_value_groups, dim=1)  # [B, H, T, D]
 
-        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)  # [B, H, T, T]
+        scores = (q @ k.transpose(-2, -1)) * self.scaling  # [B, H, T, T]
         seq_len = x.size(1)
         causal_mask = torch.ones(
             seq_len, seq_len, dtype=torch.bool, device=x.device
         ).triu(1)
         scores = scores.masked_fill(causal_mask, float("-inf"))
-        weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(v.dtype)
+        weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
         weights = F.dropout(weights, p=self.attention_dropout, training=self.training)
         context = weights @ v  # [B, H, T, D]
         context = context.transpose(1, 2).flatten(2)  # [B, T, H * D]
