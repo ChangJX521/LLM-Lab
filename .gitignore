@@ -3,3 +3,7 @@
 __pycache__/
 .venv/
 /weights/
+/tokenizers/
+/data/cosmopedia-16k/
+/data/cosmopedia-v2/
+/runs/
