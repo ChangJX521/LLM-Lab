@@ -3,21 +3,19 @@ from dataclasses import dataclass
 
 @dataclass
 class Qwen3Config:
-    """Default dimensions for Qwen3-0.6B."""
+    """Architecture parameters shared by Qwen3 model variants."""
 
-    vocab_size: int = 151936
-    hidden_size: int = 1024
-    intermediate_size: int = 3072
-    num_hidden_layers: int = 28
+    vocab_size: int
+    hidden_size: int
+    intermediate_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    max_position_embeddings: int
 
-    num_attention_heads: int = 16
-    num_key_value_heads: int = 8
-    head_dim: int = 128
-
-    max_position_embeddings: int = 32768
     rope_theta: float = 1e6
     rms_norm_eps: float = 1e-6
-
     attention_bias: bool = False
     attention_dropout: float = 0.0
     tie_word_embeddings: bool = True
